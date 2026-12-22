@@ -1,0 +1,20 @@
+{
+  "listen_host": "0.0.0.0",
+  "listen_port": 8765,
+  "token": "",
+  "llama": {
+    "binary": "llama-server",
+    "update": {
+      "enabled": true,
+      "install_dir": "",
+      "asset": "",
+      "keep_versions": 3
+    }
+  },
+  "ollama": {
+    "binary": "ollama",
+    "base_url": "http://127.0.0.1:11434"
+  },
+  "default_model_folder": "",
+  "ready_timeout_sec": 120
+}

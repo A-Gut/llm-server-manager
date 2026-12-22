@@ -1,0 +1,13 @@
+# Local secrets and machine-specific files
+server/config.json
+client/profiles.json
+
+# Windows shortcuts (absolute local paths)
+*.lnk
+
+# Python / runtime leftovers
+__pycache__/
+*.py[cod]
+*.bak
+*.tmp
+server/relaunch.log

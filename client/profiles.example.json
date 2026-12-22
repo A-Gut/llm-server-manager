@@ -1,0 +1,19 @@
+{
+  "profiles": [
+    {
+      "name": "Default",
+      "control_host": "127.0.0.1",
+      "control_port": 8765,
+      "token": "",
+      "backend": "llama.cpp",
+      "model_folder": "",
+      "model": "",
+      "llama_binary": "",
+      "llm_host": "0.0.0.0",
+      "llm_port": 8080,
+      "ollama_host": "",
+      "ollama_port": "",
+      "launch_args": ""
+    }
+  ]
+}
