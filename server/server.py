@@ -28,6 +28,7 @@ from urllib.request import Request, urlopen
 HERE = Path(os.path.abspath(__file__)).parent
 CONFIG_PATH = HERE / "config.json"
 CONFIG_EXAMPLE_PATH = HERE / "config.example.json"
+INSTANCES_PATH = HERE / "instances.json"
 OUTPUT_CAP = 256 * 1024
 IS_WINDOWS = sys.platform == "win32"
 
@@ -392,6 +393,8 @@ def write_text_file(path: Path, text: str, *, lf: bool = False) -> None:
 config: dict[str, Any] = {}
 instances: dict[str, dict[str, Any]] = {}
 instances_lock = threading.RLock()
+_last_reattach_scan = 0.0
+REATTACH_SCAN_INTERVAL_SEC = 5.0
 
 
 def load_or_bootstrap_config() -> dict[str, Any]:
@@ -1136,6 +1139,7 @@ def instance_public(inst: dict[str, Any]) -> dict[str, Any]:
         "launch_args": inst["launch_args"],
         "state": inst["state"],
         "pid": inst["pid"],
+        "reattached": bool(inst.get("reattached")),
         "error": inst["error"],
         "listen_host": inst["llm_host"] if inst["backend"] == "llama.cpp" else inst["ollama_host"],
         "listen_port": inst["llm_port"] if inst["backend"] == "llama.cpp" else inst["ollama_port"],
@@ -1326,6 +1330,7 @@ def run_llama_instance(inst: dict[str, Any]) -> None:
                         )
                     inst["state"] = "ready"
                     inst["error"] = ""
+                    persist_instances()
                     return
         except RuntimeError:
             raise
@@ -1404,6 +1409,7 @@ def run_ollama_instance(inst: dict[str, Any]) -> None:
                 if item.get("name", "").split(":")[0] == name or item.get("model", "").split(":")[0] == name:
                     inst["state"] = "ready"
                     inst["error"] = ""
+                    persist_instances()
                     return
         except Exception:
             pass
@@ -1411,10 +1417,499 @@ def run_ollama_instance(inst: dict[str, Any]) -> None:
     raise TimeoutError(f"Timed out waiting for ollama model {name} in /api/ps")
 
 
+def pid_alive(pid: Any) -> bool:
+    try:
+        pid_i = int(pid or 0)
+    except (TypeError, ValueError):
+        return False
+    if pid_i <= 0:
+        return False
+    if IS_WINDOWS:
+        try:
+            proc = subprocess.run(
+                ["tasklist", "/FI", f"PID eq {pid_i}", "/NH"],
+                capture_output=True,
+                text=True,
+                timeout=8,
+                check=False,
+            )
+            return str(pid_i) in (proc.stdout or "")
+        except Exception:
+            return False
+    try:
+        os.kill(pid_i, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def kill_pid(pid: Any) -> None:
+    try:
+        pid_i = int(pid or 0)
+    except (TypeError, ValueError):
+        return
+    if pid_i <= 0 or not pid_alive(pid_i):
+        return
+    try:
+        if IS_WINDOWS:
+            subprocess.run(
+                ["taskkill", "/PID", str(pid_i), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            return
+        try:
+            os.killpg(pid_i, signal.SIGTERM)
+        except ProcessLookupError:
+            try:
+                os.kill(pid_i, signal.SIGTERM)
+            except ProcessLookupError:
+                return
+        deadline = time.time() + 3
+        while time.time() < deadline and pid_alive(pid_i):
+            time.sleep(0.1)
+        if pid_alive(pid_i):
+            try:
+                os.killpg(pid_i, signal.SIGKILL)
+            except ProcessLookupError:
+                try:
+                    os.kill(pid_i, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+    except Exception:
+        try:
+            os.kill(pid_i, signal.SIGKILL)
+        except Exception:
+            pass
+
+
 def stop_instance_process(inst: dict[str, Any]) -> None:
-    kill_process(inst.get("proc"))
+    proc = inst.get("proc")
+    if proc is not None:
+        kill_process(proc)
+    else:
+        kill_pid(inst.get("pid"))
     inst["proc"] = None
     inst["pid"] = None
+
+
+PERSIST_INSTANCE_KEYS = (
+    "id",
+    "backend",
+    "model_folder",
+    "model",
+    "llama_binary",
+    "llm_host",
+    "llm_port",
+    "ollama_host",
+    "ollama_port",
+    "launch_args",
+    "state",
+    "pid",
+    "error",
+    "ollama_model_name",
+)
+
+
+def persist_instances() -> None:
+    """Remember running instances so a control-server restart can reattach."""
+    with instances_lock:
+        rows = []
+        for inst in instances.values():
+            if inst.get("state") == "stopped":
+                continue
+            rows.append({key: inst.get(key) for key in PERSIST_INSTANCE_KEYS})
+    try:
+        write_text_file(INSTANCES_PATH, json.dumps({"instances": rows}, indent=2) + "\n")
+    except OSError:
+        pass
+
+
+def load_persisted_instances() -> list[dict[str, Any]]:
+    if not INSTANCES_PATH.exists():
+        return []
+    try:
+        data = json.loads(INSTANCES_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    rows = data.get("instances") if isinstance(data, dict) else data
+    if not isinstance(rows, list):
+        return []
+    return [row for row in rows if isinstance(row, dict)]
+
+
+def pid_command_line(pid: int) -> str:
+    try:
+        if IS_WINDOWS:
+            proc = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    f'(Get-CimInstance Win32_Process -Filter "ProcessId={int(pid)}").CommandLine',
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            return (proc.stdout or "").strip()
+        proc = subprocess.run(
+            ["ps", "-ww", "-p", str(int(pid)), "-o", "args="],
+            capture_output=True,
+            text=True,
+            timeout=8,
+            check=False,
+        )
+        return (proc.stdout or "").strip()
+    except Exception:
+        return ""
+
+
+def list_listening_endpoints() -> list[dict[str, Any]]:
+    found: list[dict[str, Any]] = []
+    try:
+        if IS_WINDOWS:
+            proc = subprocess.run(
+                ["netstat", "-ano", "-p", "TCP"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            for line in (proc.stdout or "").splitlines():
+                if "LISTENING" not in line.upper():
+                    continue
+                parts = line.split()
+                if len(parts) < 5:
+                    continue
+                local = parts[1]
+                try:
+                    pid = int(parts[-1])
+                except ValueError:
+                    continue
+                if local.startswith("[") and "]:" in local:
+                    host, port_s = local.rsplit("]:", 1)
+                    host = host[1:]
+                elif ":" in local:
+                    host, port_s = local.rsplit(":", 1)
+                else:
+                    continue
+                try:
+                    port = int(port_s)
+                except ValueError:
+                    continue
+                found.append({"host": host, "port": port, "pid": pid})
+            return found
+        proc = subprocess.run(
+            ["lsof", "-nP", "-iTCP", "-sTCP:LISTEN"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        for line in (proc.stdout or "").splitlines()[1:]:
+            parts = line.split()
+            if len(parts) < 9:
+                continue
+            try:
+                pid = int(parts[1])
+            except ValueError:
+                continue
+            name = parts[8]
+            if ":" not in name:
+                continue
+            host, port_s = name.rsplit(":", 1)
+            host = host.strip("[]")
+            try:
+                port = int(port_s)
+            except ValueError:
+                continue
+            found.append({"host": host, "port": port, "pid": pid})
+    except Exception:
+        return found
+    return found
+
+
+def split_command(command: str) -> list[str]:
+    command = (command or "").strip()
+    if not command:
+        return []
+    try:
+        parts = shlex.split(command, posix=not IS_WINDOWS)
+    except ValueError:
+        parts = command.split()
+    cleaned: list[str] = []
+    for part in parts:
+        if len(part) >= 2 and part[0] == part[-1] and part[0] in ("'", '"'):
+            part = part[1:-1]
+        cleaned.append(part)
+    return cleaned
+
+
+def parse_llama_command(command: str) -> dict[str, Any] | None:
+    parts = split_command(command)
+    if not parts:
+        return None
+    joined = " ".join(parts).lower().replace("\\", "/")
+    if "llama-server" not in joined and "fake_llama_server" not in joined:
+        return None
+    model = ""
+    host = "127.0.0.1"
+    port = 0
+    binary = ""
+    launch: list[str] = []
+    i = 0
+    while i < len(parts):
+        token = parts[i]
+        lower = token.lower().replace("\\", "/")
+        if not binary and (
+            lower.endswith("llama-server")
+            or lower.endswith("llama-server.exe")
+            or lower.endswith("fake_llama_server.py")
+        ):
+            binary = token
+            i += 1
+            continue
+        if token in ("-m", "--model") and i + 1 < len(parts):
+            model = parts[i + 1]
+            i += 2
+            continue
+        if token == "--host" and i + 1 < len(parts):
+            host = parts[i + 1]
+            i += 2
+            continue
+        if token == "--port" and i + 1 < len(parts):
+            try:
+                port = int(parts[i + 1])
+            except ValueError:
+                port = 0
+            i += 2
+            continue
+        if binary:
+            launch.append(token)
+        i += 1
+    if not model or port <= 0:
+        return None
+    posix_absolute = model.startswith("/")
+    windows_absolute = len(model) > 2 and model[1] == ":"
+    if posix_absolute:
+        model_folder, model_name = model.rsplit("/", 1)
+    elif windows_absolute or Path(model).is_absolute():
+        model_path = Path(model)
+        model_folder = str(model_path.parent)
+        model_name = model_path.name
+    else:
+        model_folder = ""
+        model_name = model
+    try:
+        launch_args = shlex.join(launch)
+    except AttributeError:
+        launch_args = " ".join(launch)
+    return {
+        "backend": "llama.cpp",
+        "model_folder": model_folder,
+        "model": model_name,
+        "llama_binary": binary,
+        "llm_host": host,
+        "llm_port": port,
+        "ollama_host": "",
+        "ollama_port": None,
+        "launch_args": launch_args,
+        "listen_host": host,
+        "listen_port": port,
+    }
+
+
+def llama_health_ok(host: str, port: int) -> bool:
+    url = f"http://{health_host(host)}:{port}/health"
+    try:
+        with urlopen(url, timeout=2) as resp:
+            return 200 <= resp.status < 300
+    except Exception:
+        return False
+
+
+def restore_instance_record(saved: dict[str, Any], pid: int) -> dict[str, Any]:
+    fields = {
+        "backend": str(saved.get("backend") or "llama.cpp"),
+        "model_folder": str(saved.get("model_folder") or ""),
+        "model": str(saved.get("model") or ""),
+        "llama_binary": str(saved.get("llama_binary") or ""),
+        "llm_host": str(saved.get("llm_host") or ""),
+        "llm_port": saved.get("llm_port"),
+        "ollama_host": str(saved.get("ollama_host") or ""),
+        "ollama_port": saved.get("ollama_port"),
+        "launch_args": str(saved.get("launch_args") or ""),
+    }
+    inst = create_instance_record(fields)
+    saved_id = str(saved.get("id") or "").strip()
+    if saved_id:
+        inst["id"] = saved_id
+    inst["pid"] = pid
+    inst["proc"] = None
+    inst["reattached"] = True
+    inst["ollama_model_name"] = str(saved.get("ollama_model_name") or "")
+    inst["busy"] = False
+    healthy = False
+    if inst["backend"] == "llama.cpp" and inst.get("llm_port"):
+        healthy = llama_health_ok(str(inst.get("llm_host") or ""), int(inst["llm_port"]))
+    elif inst["backend"] == "ollama" and inst.get("ollama_port"):
+        try:
+            http_json(
+                "GET",
+                f"http://{health_host(str(inst.get('ollama_host') or ''))}:{int(inst['ollama_port'])}/api/tags",
+                timeout=2,
+            )
+            healthy = True
+        except Exception:
+            healthy = False
+    inst["state"] = "ready" if healthy else "starting"
+    inst["error"] = ""
+    append_output(
+        inst,
+        f"[reattached] pid {pid}; earlier process output is unavailable after the control server restart\n",
+    )
+    return inst
+
+
+def tracked_ports_and_pids() -> tuple[set[int], set[int]]:
+    ports: set[int] = set()
+    pids: set[int] = set()
+    with instances_lock:
+        for inst in instances.values():
+            port = inst["llm_port"] if inst.get("backend") == "llama.cpp" else inst.get("ollama_port")
+            try:
+                if port:
+                    ports.add(int(port))
+            except (TypeError, ValueError):
+                pass
+            try:
+                if inst.get("pid"):
+                    pids.add(int(inst["pid"]))
+            except (TypeError, ValueError):
+                pass
+    return ports, pids
+
+
+def refresh_reattached_liveness() -> None:
+    changed = False
+    drop_ids: list[str] = []
+    with instances_lock:
+        for inst_id, inst in list(instances.items()):
+            if inst.get("proc") is not None:
+                proc = inst["proc"]
+                if proc.poll() is not None and inst.get("state") in ("starting", "ready"):
+                    inst["state"] = "error"
+                    inst["error"] = f"Process exited with code {proc.returncode}"
+                    inst["pid"] = None
+                    changed = True
+                continue
+            pid = inst.get("pid")
+            dead = (not pid) or (not pid_alive(pid))
+            if inst.get("reattached") and dead:
+                drop_ids.append(inst_id)
+                changed = True
+                continue
+            if pid and not pid_alive(pid) and inst.get("state") in ("starting", "ready"):
+                inst["state"] = "error"
+                inst["error"] = "Reattached process is no longer running"
+                inst["pid"] = None
+                changed = True
+        for inst_id in drop_ids:
+            instances.pop(inst_id, None)
+    if changed:
+        persist_instances()
+
+
+def reattach_instances(*, force: bool = False) -> int:
+    """Adopt surviving llama/ollama processes after a control-server restart."""
+    global _last_reattach_scan
+    now = time.time()
+    if not force and (now - _last_reattach_scan) < REATTACH_SCAN_INTERVAL_SEC:
+        refresh_reattached_liveness()
+        return 0
+    _last_reattach_scan = now
+    refresh_reattached_liveness()
+
+    control_port = int(config.get("listen_port") or 8765)
+    listeners = list_listening_endpoints()
+    by_port: dict[int, list[dict[str, Any]]] = {}
+    for item in listeners:
+        by_port.setdefault(int(item["port"]), []).append(item)
+
+    adopted = 0
+    ports, pids = tracked_ports_and_pids()
+
+    for saved in load_persisted_instances():
+        backend = str(saved.get("backend") or "")
+        port = saved.get("llm_port") if backend == "llama.cpp" else saved.get("ollama_port")
+        try:
+            port_i = int(port or 0)
+        except (TypeError, ValueError):
+            port_i = 0
+        if port_i <= 0 or port_i == control_port or port_i in ports:
+            continue
+        candidates = by_port.get(port_i) or []
+        pid = 0
+        saved_pid = saved.get("pid")
+        if saved_pid and pid_alive(saved_pid):
+            pid = int(saved_pid)
+        elif candidates:
+            pid = int(candidates[0]["pid"])
+        if not pid or not pid_alive(pid):
+            continue
+        inst = restore_instance_record(saved, pid)
+        with instances_lock:
+            if inst["id"] in instances or port_i in tracked_ports_and_pids()[0]:
+                continue
+            instances[inst["id"]] = inst
+        ports.add(port_i)
+        pids.add(pid)
+        adopted += 1
+
+    for item in listeners:
+        port_i = int(item["port"])
+        pid = int(item["pid"])
+        if port_i == control_port or port_i in ports or pid in pids:
+            continue
+        command = pid_command_line(pid)
+        parsed = parse_llama_command(command)
+        if parsed is None:
+            continue
+        if int(parsed["llm_port"]) != port_i:
+            # Prefer the listening port if the command line omitted or mismatched it.
+            parsed["llm_port"] = port_i
+            parsed["listen_port"] = port_i
+        if not parsed.get("llm_host"):
+            parsed["llm_host"] = item.get("host") or "127.0.0.1"
+        inst = restore_instance_record(parsed, pid)
+        with instances_lock:
+            if port_i in tracked_ports_and_pids()[0]:
+                continue
+            instances[inst["id"]] = inst
+        ports.add(port_i)
+        pids.add(pid)
+        adopted += 1
+
+    if adopted:
+        persist_instances()
+        print(f"Reattached {adopted} running instance(s)")
+    return adopted
+
+
+def watch_reattached_instances() -> None:
+    while True:
+        try:
+            reattach_instances(force=False)
+        except Exception:
+            traceback.print_exc()
+        time.sleep(2)
 
 
 def start_instance_worker(inst_id: str) -> None:
@@ -1435,10 +1930,12 @@ def start_instance_worker(inst_id: str) -> None:
                 inst["state"] = "error"
                 inst["error"] = str(exc)
                 inst["busy"] = False
+        persist_instances()
         return
     with instances_lock:
         if inst_id in instances:
             inst["busy"] = False
+    persist_instances()
 
 
 def apply_fields(inst: dict[str, Any], fields: dict[str, Any]) -> None:
@@ -1460,6 +1957,7 @@ def handle_start(body: dict[str, Any]) -> dict[str, Any]:
     inst["busy"] = True
     with instances_lock:
         instances[inst["id"]] = inst
+    persist_instances()
     threading.Thread(target=start_instance_worker, args=(inst["id"],), daemon=True).start()
     return instance_public(inst)
 
@@ -1524,6 +2022,7 @@ def handle_stop(inst_id: str) -> dict[str, Any]:
             # Drop stopped instances from the registry so they leave the UI list.
             public = instance_public(inst)
             instances.pop(inst_id, None)
+        persist_instances()
         return public
     except Exception:
         with instances_lock:
@@ -1942,7 +2441,7 @@ class Handler(BaseHTTPRequestHandler):
                 200,
                 {
                     "ok": True,
-                    "server_build": "safe-update-13",
+                    "server_build": "safe-update-15",
                     "start_wrapper": start_wrapper_enabled(),
                 },
             )
@@ -1954,6 +2453,7 @@ class Handler(BaseHTTPRequestHandler):
 
         try:
             if path == "/api/instances":
+                reattach_instances(force=False)
                 with instances_lock:
                     payload = [
                         instance_public(i)
@@ -1999,7 +2499,7 @@ class Handler(BaseHTTPRequestHandler):
                         "auth_required": bool(configured_token()),
                         "update_supported": True,
                         "update_allowed_files": sorted(UPDATE_ALLOWED_FILES),
-                        "server_build": "safe-update-13",
+                        "server_build": "safe-update-15",
                         "start_wrapper": start_wrapper_enabled(),
                         "ready_timeout_sec": float(config.get("ready_timeout_sec") or 120),
                         "llama_update": llama_status_payload(),
@@ -2179,6 +2679,8 @@ def main() -> None:
     else:
         print("Auth: disabled (set token in config.json to require Authorization)")
     print("Remote update: POST /api/update (token required)")
+    reattach_instances(force=True)
+    threading.Thread(target=watch_reattached_instances, daemon=True).start()
     if start_wrapper_enabled():
         print("Start wrapper: enabled (same terminal will relaunch after updates)")
     else:

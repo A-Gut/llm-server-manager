@@ -1,5 +1,6 @@
 # Local secrets and machine-specific files
 server/config.json
+server/instances.json
 client/profiles.json
 
 # Windows shortcuts (absolute local paths)
